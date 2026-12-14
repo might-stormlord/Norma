@@ -214,6 +214,19 @@ type Options struct {
 	// back via Session.SessionID).
 	SessionID string
 
+	// ReplayThinkingOnResume keeps assistant thinking blocks whose Signature is
+	// empty when a transcript is resumed, instead of dropping them as
+	// incomplete. Anthropic thinking blocks always carry a signature, so an
+	// empty one there means an interrupted stream and must be dropped (the
+	// historical default). OpenAI-format providers (vLLM, DeepSeek, …) carry
+	// the reasoning in reasoning_content and never sign it: dropping it on
+	// resume makes every replayed assistant turn diverge from the prompt the
+	// server last computed — defeating prefix caching at the first reasoning
+	// block — and breaks chat templates (Qwen) that re-inject previous turns'
+	// reasoning. Set true when the configured provider speaks an OpenAI-format
+	// wire where reasoning_content is replayed verbatim.
+	ReplayThinkingOnResume bool
+
 	// TokenBudget, when > 0, lets the agent keep working (with budget nudges)
 	// after it would otherwise stop, until ~90% of the output-token budget or
 	// diminishing returns.
@@ -407,7 +420,7 @@ func (s *Session) Resume(sessionID string) error {
 		return err
 	}
 	msgs, usage := transcript.Messages(recs)
-	s.messages = cleanResumed(msgs)
+	s.messages = cleanResumed(msgs, s.opts.ReplayThinkingOnResume)
 	s.usage = usage
 	s.sessionID = sessionID
 	s.writer = s.store.ResumeWriter(sessionID, transcript.LastUUID(recs))
@@ -416,16 +429,19 @@ func (s *Session) Resume(sessionID string) error {
 
 // cleanResumed repairs resumed transcript history:
 //  1. strips BlockThinking blocks with an empty signature (e.g. an interrupted
-//     stream before signature arrival) and drops any emptied messages;
+//     stream before signature arrival) and drops any emptied messages — unless
+//     replayThinking is set, in which case unsigned thinking blocks are kept
+//     (OpenAI-format providers never sign reasoning; see
+//     Options.ReplayThinkingOnResume);
 //  2. runs llm.PairToolBlocks across the full history (not only trailing turns)
 //     so non-trailing orphan tool_use / tool_result pairs are dropped cleanly.
-func cleanResumed(msgs []llm.Message) []llm.Message {
+func cleanResumed(msgs []llm.Message, replayThinking bool) []llm.Message {
 	filtered := make([]llm.Message, 0, len(msgs))
 	for _, m := range msgs {
 		if m.Role == llm.RoleAssistant {
 			kept := make([]llm.ContentBlock, 0, len(m.Content))
 			for _, b := range m.Content {
-				if b.Type == llm.BlockThinking && strings.TrimSpace(b.Signature) == "" {
+				if b.Type == llm.BlockThinking && strings.TrimSpace(b.Signature) == "" && !replayThinking {
 					continue
 				}
 				kept = append(kept, b)
